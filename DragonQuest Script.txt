@@ -417,6 +417,147 @@ GAME_STATE = sanitizeSaveState(GAME_STATE);
 //#endregion
 
 /* ============================================================================
+   [SECTION] NUMERIC BOUNDS & LOGICAL CONSISTENCY VALIDATION
+   ========================================================================== */
+//#region BOUNDS_VALIDATION
+
+// Validate numeric bounds and logical consistency of SAVE state
+function validateSaveLogic(state) {
+    const warnings = [];
+
+    // 1. HP BOUNDS - Current HP can't exceed Max HP or be negative
+    const hpParts = (state.HP || "15/15").split('/');
+    const currentHP = parseInt(hpParts[0]) || 0;
+    const maxHP = parseInt(hpParts[1]) || 15;
+
+    if (currentHP > maxHP) {
+        state.HP = `${maxHP}/${maxHP}`; // Cap current HP to max
+        warnings.push(`Current HP (${currentHP}) exceeded Max HP (${maxHP}), capped to ${maxHP}/${maxHP}`);
+    }
+    if (currentHP < 0) {
+        state.HP = `0/${maxHP}`; // HP can't be negative
+        warnings.push(`HP was negative, set to 0/${maxHP}`);
+    }
+    if (maxHP < 15 || maxHP > 999) {
+        state.HP = "15/15"; // Max HP should be reasonable
+        warnings.push(`Max HP out of bounds, reset to 15/15`);
+    }
+
+    // 2. MP BOUNDS - Current MP can't exceed Max MP or be negative
+    const mpParts = (state.MP || "0/0").split('/');
+    const currentMP = parseInt(mpParts[0]) || 0;
+    const maxMP = parseInt(mpParts[1]) || 0;
+
+    if (currentMP > maxMP) {
+        state.MP = `${maxMP}/${maxMP}`; // Cap current MP to max
+        warnings.push(`Current MP (${currentMP}) exceeded Max MP (${maxMP}), capped to ${maxMP}/${maxMP}`);
+    }
+    if (currentMP < 0) {
+        state.MP = `0/${maxMP}`; // MP can't be negative
+        warnings.push(`MP was negative, set to 0/${maxMP}`);
+    }
+    if (maxMP < 0 || maxMP > 999) {
+        state.MP = "0/0"; // Max MP should be reasonable
+        warnings.push(`Max MP out of bounds, reset to 0/0`);
+    }
+
+    // 3. LEVEL BOUNDS - Must be 1-20 (based on LEVEL_THRESHOLDS)
+    const level = parseInt(state.LVL) || 1;
+    if (level < 1) {
+        state.LVL = "1";
+        warnings.push(`Level was less than 1, reset to 1`);
+    }
+    if (level > 20) {
+        state.LVL = "20";
+        warnings.push(`Level exceeded 20, capped to 20`);
+    }
+
+    // 4. GOLD BOUNDS - Can't be negative
+    const gold = parseInt(state.GOLD) || 0;
+    if (gold < 0) {
+        state.GOLD = "0";
+        warnings.push(`Gold was negative, reset to 0`);
+    }
+    if (gold > 999999) {
+        state.GOLD = "999999"; // Reasonable cap
+        warnings.push(`Gold exceeded cap, set to 999999`);
+    }
+
+    // 5. EXP BOUNDS - Can't be negative
+    const exp = parseInt(state.EXP) || 0;
+    if (exp < 0) {
+        state.EXP = "0";
+        warnings.push(`EXP was negative, reset to 0`);
+    }
+    if (exp > 999999) {
+        state.EXP = "999999"; // Reasonable cap
+        warnings.push(`EXP exceeded cap, set to 999999`);
+    }
+
+    // 6. STR/AGI BOUNDS - Should be reasonable (1-255)
+    const str = parseInt(state.STR) || 4;
+    if (str < 1 || str > 255) {
+        state.STR = "4";
+        warnings.push(`STR out of bounds (${str}), reset to 4`);
+    }
+
+    const agi = parseInt(state.AGI) || 4;
+    if (agi < 1 || agi > 255) {
+        state.AGI = "4";
+        warnings.push(`AGI out of bounds (${agi}), reset to 4`);
+    }
+
+    // 7. KEYS BOUNDS - Can't be negative
+    const keys = parseInt(state.KEYS) || 0;
+    if (keys < 0) {
+        state.KEYS = "0";
+        warnings.push(`KEYS was negative, reset to 0`);
+    }
+    if (keys > 99) {
+        state.KEYS = "99"; // Reasonable cap
+        warnings.push(`KEYS exceeded 99, capped to 99`);
+    }
+
+    // 8. LOGICAL CONSISTENCY - Combat in towns is impossible
+    const loc = (state.LOC || "").toUpperCase();
+    const inTown = ["BRECCONARY", "GARINHAM", "RIMULDAR", "CANTLIN", "TANTEGEL_THRONE", "TANTEGEL_COURTYARD", "TANTEGEL_BASEMENT"].includes(loc);
+
+    if (inTown && state.COMBAT && state.COMBAT.trim()) {
+        state.COMBAT = "";
+        warnings.push(`Cannot be in combat while in town/castle, cleared COMBAT state`);
+    }
+
+    // 9. DEATH STATE - If HP is 0, should not be in combat
+    if (currentHP === 0 && state.COMBAT && state.COMBAT.trim()) {
+        state.COMBAT = "";
+        warnings.push(`Cannot be in combat with 0 HP, cleared COMBAT state`);
+    }
+
+    // 10. STATUS CONSISTENCY - Shop status only valid in towns
+    const status = (state.STATUS || "").toUpperCase();
+    const shopStatuses = ["SHOP_WEAPON", "SHOP_ARMOR", "SHOP_ITEM", "INN"];
+
+    if (shopStatuses.some(s => status.includes(s)) && !inTown) {
+        state.STATUS = "";
+        warnings.push(`Shop/Inn status invalid outside towns, cleared STATUS`);
+    }
+
+    return { state, warnings };
+}
+
+// Apply bounds validation to GAME_STATE
+const validationResult = validateSaveLogic(GAME_STATE);
+GAME_STATE = validationResult.state;
+
+// If there were warnings, log them (optional, for debugging)
+if (DEBUG && validationResult.warnings.length > 0) {
+    // These warnings could be surfaced to the LLM in a future version
+    // For now they silently correct the state
+}
+
+//#endregion
+
+/* ============================================================================
    [SECTION] CANON GUIDANCE
    ========================================================================== */
 //#region CANON
