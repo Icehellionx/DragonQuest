@@ -305,6 +305,134 @@ const EXITS = {
 };
 
 /* ============================================================================
+   [SECTION] LOCATION COORDINATE SYSTEM (Stateless Map Validation)
+   ========================================================================== */
+//#region COORDINATES
+
+// Define coordinates for all locations on a grid
+// Overworld uses a shared coordinate space
+// Castles/Towns/Dungeons use internal coordinate spaces
+const LOCATION_COORDINATES = {
+    // Tantegel Castle (internal coordinate space)
+    "TANTEGEL_THRONE": { x: 0, y: 0, z: 0, zone: "tantegel" },
+    "TANTEGEL_COURTYARD": { x: 0, y: 1, z: 0, zone: "tantegel" },
+    "TANTEGEL_BASEMENT": { x: 0, y: 0, z: -1, zone: "tantegel" },
+
+    // Overworld (shared coordinate space)
+    // Tantegel Castle is at center (50, 50)
+    "OVERWORLD": { x: 50, y: 50, z: 0, zone: "overworld", radius: 100 }, // Covers large area
+
+    // Towns (entry points to internal spaces)
+    "BRECCONARY": { x: 45, y: 55, z: 0, zone: "brecconary_town" },
+    "GARINHAM": { x: 35, y: 45, z: 0, zone: "garinham_town" },
+    "RIMULDAR": { x: 70, y: 30, z: 0, zone: "rimuldar_town" },
+    "CANTLIN": { x: 80, y: 70, z: 0, zone: "cantlin_town" },
+
+    // Caves/Dungeons (separate coordinate spaces)
+    "CAVE": { x: 0, y: 0, z: 0, zone: "cave_dungeon" },
+
+    // Charlock Castle (requires Rainbow Bridge)
+    "CHARLOCK_ENTRANCE": { x: 90, y: 90, z: 0, zone: "charlock" },
+    "CHARLOCK_THRONE": { x: 90, y: 91, z: 0, zone: "charlock" }
+};
+
+// Define valid movement directions and their coordinate changes
+const MOVEMENT_VECTORS = {
+    "NORTH": { dx: 0, dy: -1, dz: 0 },
+    "SOUTH": { dx: 0, dy: 1, dz: 0 },
+    "EAST": { dx: 1, dy: 0, dz: 0 },
+    "WEST": { dx: -1, dy: 0, dz: 0 },
+    "UP": { dx: 0, dy: 0, dz: 1 },
+    "DOWN": { dx: 0, dy: 0, dz: -1 }
+};
+
+// Special teleportation spells that bypass spatial validation
+const TELEPORT_SPELLS = ["RETURN", "OUTSIDE"];
+
+// Zone transitions (locations that can connect to different zones)
+const ZONE_PORTALS = {
+    // From Tantegel courtyard, can exit to overworld
+    "TANTEGEL_COURTYARD": ["OVERWORLD", "TANTEGEL_THRONE"],
+    // From overworld, can enter towns/castles/caves
+    "OVERWORLD": ["TANTEGEL_COURTYARD", "BRECCONARY", "GARINHAM", "RIMULDAR", "CANTLIN", "CAVE", "CHARLOCK_ENTRANCE"],
+    // From towns, can return to overworld
+    "BRECCONARY": ["OVERWORLD"],
+    "GARINHAM": ["OVERWORLD"],
+    "RIMULDAR": ["OVERWORLD"],
+    "CANTLIN": ["OVERWORLD"],
+    // From cave, can return to overworld
+    "CAVE": ["OVERWORLD"],
+    // Charlock access
+    "CHARLOCK_ENTRANCE": ["OVERWORLD", "CHARLOCK_THRONE"],
+    "CHARLOCK_THRONE": ["CHARLOCK_ENTRANCE"]
+};
+
+// Calculate distance between two locations
+function getLocationDistance(loc1, loc2) {
+    const coord1 = LOCATION_COORDINATES[loc1];
+    const coord2 = LOCATION_COORDINATES[loc2];
+
+    if (!coord1 || !coord2) return Infinity;
+
+    // Different zones = not directly adjacent (unless portal exists)
+    if (coord1.zone !== coord2.zone) {
+        return Infinity;
+    }
+
+    // Calculate Manhattan distance (sum of absolute differences)
+    const dx = Math.abs(coord2.x - coord1.x);
+    const dy = Math.abs(coord2.y - coord1.y);
+    const dz = Math.abs(coord2.z - coord1.z);
+
+    return dx + dy + dz;
+}
+
+// Check if movement from one location to another is spatially valid
+function isValidMovement(fromLoc, toLoc, hasUsedTeleport = false) {
+    // Special case: first turn or no previous location
+    if (!fromLoc || fromLoc === toLoc) return true;
+
+    // Death teleports player to Tantegel Throne (always valid)
+    if (toLoc === "TANTEGEL_THRONE") return true;
+
+    // Teleport spells can go anywhere
+    if (hasUsedTeleport) return true;
+
+    const fromCoord = LOCATION_COORDINATES[fromLoc];
+    const toCoord = LOCATION_COORDINATES[toLoc];
+
+    if (!fromCoord || !toCoord) {
+        // Unknown location - reject
+        return false;
+    }
+
+    // Check if this is a valid portal transition between zones
+    if (fromCoord.zone !== toCoord.zone) {
+        const allowedPortals = ZONE_PORTALS[fromLoc] || [];
+        return allowedPortals.includes(toLoc);
+    }
+
+    // Same zone - check spatial adjacency
+    const distance = getLocationDistance(fromLoc, toLoc);
+
+    // Special case: OVERWORLD has large radius (can move within it)
+    if (fromLoc === "OVERWORLD" && toLoc === "OVERWORLD") return true;
+
+    // Must be adjacent (distance <= 1) or connected by EXITS
+    if (distance <= 1) return true;
+
+    // Check if connected in EXITS database (for special connections)
+    const exits = EXITS[fromLoc] || {};
+    const exitDestinations = Object.values(exits).filter(x => x);
+    if (exitDestinations.includes(toLoc)) return true;
+
+    // Not a valid movement
+    return false;
+}
+
+//#endregion
+
+/* ============================================================================
    [SECTION] SAVE STATE SANITIZATION
    ========================================================================== */
 //#region SANITIZATION
@@ -720,7 +848,7 @@ function validateFlagPrerequisites(state) {
 }
 
 // Validate location accessibility (some locations require flags)
-function validateLocationAccess(state) {
+function validateLocationAccess(state, previousState) {
     const warnings = [];
     const location = (state.LOC || "").toUpperCase();
     const flags = (state.FLAGS || "").split(',').map(f => f.trim().toUpperCase()).filter(x => x);
@@ -741,6 +869,27 @@ function validateLocationAccess(state) {
             // Missing required flag for location - move to safe location
             state.LOC = "TANTEGEL_THRONE";
             warnings.push(`Location ${location} requires flags ${required.join(', ')}, moved to TANTEGEL_THRONE`);
+        }
+    }
+
+    // SPATIAL VALIDATION - Check if movement makes sense on the map
+    if (previousState) {
+        const previousLoc = (previousState.LOC || "").toUpperCase();
+        const currentLoc = location;
+
+        // Check if this is a valid spatial movement
+        if (previousLoc && currentLoc !== previousLoc) {
+            // Check if RETURN or OUTSIDE spell was used (allows teleportation)
+            const status = (state.STATUS || "").toUpperCase();
+            const hasUsedTeleport = status.includes("RETURN") || status.includes("OUTSIDE") || status.includes("TELEPORT");
+
+            const movementValid = isValidMovement(previousLoc, currentLoc, hasUsedTeleport);
+
+            if (!movementValid) {
+                // Invalid teleportation detected - reject the movement
+                state.LOC = previousLoc; // Stay at previous location
+                warnings.push(`Invalid spatial movement from ${previousLoc} to ${currentLoc}, movement rejected`);
+            }
         }
     }
 
@@ -767,8 +916,8 @@ const flagResult = validateFlagPrerequisites(GAME_STATE);
 GAME_STATE = flagResult.state;
 advancedWarnings = advancedWarnings.concat(flagResult.warnings);
 
-// Location access validation
-const locationResult = validateLocationAccess(GAME_STATE);
+// Location access validation (with spatial movement validation)
+const locationResult = validateLocationAccess(GAME_STATE, previousSaveState);
 GAME_STATE = locationResult.state;
 advancedWarnings = advancedWarnings.concat(locationResult.warnings);
 
