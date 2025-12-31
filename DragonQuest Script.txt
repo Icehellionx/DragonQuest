@@ -27,26 +27,23 @@ let APPLY_LIMIT = 15;
 //#region SAVE_PARSER
 
 function parseSaveState() {
-    const _lmArr = (context && context.chat && context.chat.last_messages)
-        ? context.chat.last_messages : null;
-    if (!_lmArr || _lmArr.length < 2) return null;
+    // Access last_messages as array of strings (0 = most recent, 1 = previous, etc.)
+    const _lmArr = (context && context.character && context.character.last_messages)
+        ? context.character.last_messages : null;
+    if (!_lmArr || _lmArr.length < 1) return null;
 
-    // Try last AI message (index -2 if user is -1)
-    let aiLastMsg = _lmArr[_lmArr.length - 2];
-    let msgText = (aiLastMsg && typeof aiLastMsg.message === "string")
-        ? aiLastMsg.message : String(aiLastMsg || "");
-
-    // Fallback: search backwards for SAVE block
-    if (!msgText.includes("[SAVE:")) {
-        for (let i = _lmArr.length - 1; i >= 0; i--) {
-            const item = _lmArr[i];
-            const txt = (item && typeof item.message === "string") ? item.message : String(item || "");
-            if (txt.includes("[SAVE:")) {
-                msgText = txt;
-                break;
-            }
+    // Search backwards through messages for most recent SAVE block
+    // Index 0 = most recent, 1 = previous, 2 = before that, etc.
+    let msgText = "";
+    for (let i = 0; i < _lmArr.length; i++) {
+        const txt = String(_lmArr[i] || "");
+        if (txt.includes("[SAVE:")) {
+            msgText = txt;
+            break;
         }
     }
+
+    if (!msgText) return null;
 
     // Match SAVE block (non-greedy, handles multiline)
     const saveMatch = msgText.match(/\[SAVE:\s*([^\]]+?)\]/);
@@ -69,24 +66,22 @@ function parseSaveState() {
 
 // Check if last AI message has valid SAVE block
 function checkSaveBlockPresent() {
-    const _lmArr = (context && context.chat && context.chat.last_messages) || [];
-    if (_lmArr.length < 2) return true; // First turn, no check needed
+    const _lmArr = (context && context.character && context.character.last_messages) || [];
+    if (_lmArr.length < 1) return true; // First turn, no check needed
 
-    const aiLastMsg = _lmArr[_lmArr.length - 2];
-    const msgText = (aiLastMsg && typeof aiLastMsg.message === "string")
-        ? aiLastMsg.message : String(aiLastMsg || "");
+    // Index 0 = most recent message, should have SAVE block
+    const msgText = String(_lmArr[0] || "");
 
     return msgText.includes("[SAVE:");
 }
 
 // Comprehensive SAVE state validation - returns error details or null if valid
 function validateSaveStateIntegrity() {
-    const _lmArr = (context && context.chat && context.chat.last_messages) || [];
-    if (_lmArr.length < 2) return null; // First turn, skip validation
+    const _lmArr = (context && context.character && context.character.last_messages) || [];
+    if (_lmArr.length < 1) return null; // First turn, skip validation
 
-    const aiLastMsg = _lmArr[_lmArr.length - 2];
-    const msgText = (aiLastMsg && typeof aiLastMsg.message === "string")
-        ? aiLastMsg.message : String(aiLastMsg || "");
+    // Index 0 = most recent message
+    const msgText = String(_lmArr[0] || "");
 
     // Check 1: SAVE block exists
     if (!msgText.includes("[SAVE:")) {
@@ -562,14 +557,14 @@ if (DEBUG && validationResult.warnings.length > 0) {
 
 // Get previous SAVE state from chat history for comparison
 function getPreviousSaveState() {
-    const _lmArr = (context && context.chat && context.chat.last_messages) || [];
-    if (_lmArr.length < 4) return null; // Need at least 2 turns of history
+    const _lmArr = (context && context.character && context.character.last_messages) || [];
+    if (_lmArr.length < 2) return null; // Need at least 2 messages in history
 
-    // Look back through messages to find the second-to-last SAVE block
-    // (last is current turn, we want the one before that)
-    for (let i = _lmArr.length - 3; i >= 0; i--) {
-        const item = _lmArr[i];
-        const txt = (item && typeof item.message === "string") ? item.message : String(item || "");
+    // Index 0 = most recent (current turn), Index 1 = previous turn
+    // We want to find the SAVE block from the previous turn
+    // Start searching from index 1 onwards (skipping index 0)
+    for (let i = 1; i < _lmArr.length; i++) {
+        const txt = String(_lmArr[i] || "");
         if (txt.includes("[SAVE:")) {
             const saveMatch = txt.match(/\[SAVE:\s*([^\]]+?)\]/);
             if (saveMatch) {
