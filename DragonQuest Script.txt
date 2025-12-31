@@ -79,6 +79,99 @@ function checkSaveBlockPresent() {
     return msgText.includes("[SAVE:");
 }
 
+// Comprehensive SAVE state validation - returns error details or null if valid
+function validateSaveStateIntegrity() {
+    const _lmArr = (context && context.chat && context.chat.last_messages) || [];
+    if (_lmArr.length < 2) return null; // First turn, skip validation
+
+    const aiLastMsg = _lmArr[_lmArr.length - 2];
+    const msgText = (aiLastMsg && typeof aiLastMsg.message === "string")
+        ? aiLastMsg.message : String(aiLastMsg || "");
+
+    // Check 1: SAVE block exists
+    if (!msgText.includes("[SAVE:")) {
+        return {
+            error: "MISSING_SAVE_BLOCK",
+            message: "No [SAVE: ...] block found in your last message!"
+        };
+    }
+
+    // Check 2: SAVE block is properly formatted
+    const saveMatch = msgText.match(/\[SAVE:\s*([^\]]+?)\]/);
+    if (!saveMatch) {
+        return {
+            error: "MALFORMED_SAVE_BLOCK",
+            message: "SAVE block found but could not be parsed! Check for missing brackets or invalid format."
+        };
+    }
+
+    const saveStr = saveMatch[1].replace(/\s+/g, ' ').trim();
+
+    // Check 3: Has field separators
+    if (!saveStr.includes('|')) {
+        return {
+            error: "MISSING_FIELD_SEPARATORS",
+            message: "SAVE block missing | (pipe) separators between fields!"
+        };
+    }
+
+    // Check 4: Parse into key-value pairs
+    const state = {};
+    const pairs = saveStr.split('|');
+    for (const pair of pairs) {
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = pair.substring(0, eqIdx).trim();
+        const val = pair.substring(eqIdx + 1).trim();
+        if (key) state[key] = val;
+    }
+
+    // Check 5: Required fields present
+    const requiredFields = ['HP', 'MP', 'LVL', 'GOLD', 'EXP', 'STR', 'AGI', 'LOC', 'INV', 'EQP_W', 'EQP_A', 'EQP_S', 'KEYS', 'FLAGS', 'COMBAT', 'STATUS'];
+    const missingFields = requiredFields.filter(f => !(f in state));
+
+    if (missingFields.length > 0) {
+        return {
+            error: "MISSING_REQUIRED_FIELDS",
+            message: `SAVE block missing required fields: ${missingFields.join(', ')}`,
+            missingFields: missingFields
+        };
+    }
+
+    // Check 6: HP and MP have proper format (##/##)
+    const hpFormat = /^\d+\/\d+$/;
+    if (!hpFormat.test(state.HP)) {
+        return {
+            error: "INVALID_HP_FORMAT",
+            message: `HP must be in format ##/## (e.g., 15/15), got: ${state.HP}`
+        };
+    }
+    if (!hpFormat.test(state.MP)) {
+        return {
+            error: "INVALID_MP_FORMAT",
+            message: `MP must be in format ##/## (e.g., 0/0), got: ${state.MP}`
+        };
+    }
+
+    // Check 7: Critical string fields are not null/undefined
+    if (state.LOC === 'null' || state.LOC === 'undefined' || !state.LOC) {
+        return {
+            error: "INVALID_LOCATION",
+            message: `LOC field is invalid: ${state.LOC}`
+        };
+    }
+
+    if (state.FLAGS === 'null' || state.FLAGS === 'undefined') {
+        return {
+            error: "INVALID_FLAGS",
+            message: `FLAGS field contains null/undefined instead of actual flags`
+        };
+    }
+
+    // All checks passed
+    return null;
+}
+
 const DEFAULT_SAVE = {
     HP: "15/15", MP: "0/0", LVL: "1", GOLD: "120", EXP: "0",
     STR: "4", AGI: "4", LOC: "TANTEGEL_THRONE", INV: "",
@@ -215,6 +308,113 @@ const EXITS = {
     CHARLOCK_ENTRANCE: { north: "CHARLOCK_THRONE", south: "OVERWORLD" },
     CHARLOCK_THRONE: { south: "CHARLOCK_ENTRANCE" }
 };
+
+/* ============================================================================
+   [SECTION] SAVE STATE SANITIZATION
+   ========================================================================== */
+//#region SANITIZATION
+
+// Define all valid quest flags
+const VALID_FLAGS = [
+    "GAME_START",
+    "PRINCESS_SAVED",
+    "GWAELINS_LOVE_RECEIVED",
+    "ERDRICKS_TOKEN_FOUND",
+    "ERDRICKS_ARMOR_FOUND",
+    "ERDRICKS_SWORD_FOUND",
+    "SUNSTONE_FOUND",
+    "STAFF_OF_RAIN_FOUND",
+    "RAINBOW_DROP_CREATED",
+    "RAINBOW_BRIDGE_CREATED",
+    "DRAGONLORD_DEFEATED",
+    "GAME_WON",
+    "MERCHANTS_FLUTE",
+    "STONES_OF_SUNLIGHT",
+    "GWAELINS_LOVE",
+    "CURSED_BELT",
+    "SILVER_HARP",
+    "DEATH_NECKLACE",
+    "DRAGONS_SCALE",
+    "FAIRY_WATER_ACTIVE"
+];
+
+// Sanitize SAVE state values to only allow valid game items/flags/locations
+// This prevents the LLM from creating fake items, monsters, or quest flags
+function sanitizeSaveState(state) {
+    // 1. Sanitize INVENTORY - only keep valid EQUIPMENT items
+    if (state.INV) {
+        const invItems = state.INV.split(',').map(i => i.trim().toUpperCase()).filter(x => x);
+        const validItems = invItems.filter(item => EQUIPMENT.hasOwnProperty(item));
+        state.INV = validItems.join(',');
+    }
+
+    // 2. Sanitize EQUIPPED WEAPON - must be valid weapon or empty
+    if (state.EQP_W) {
+        const weapon = state.EQP_W.trim().toUpperCase();
+        if (weapon && (!EQUIPMENT[weapon] || EQUIPMENT[weapon].type !== "weapon")) {
+            state.EQP_W = DEFAULT_SAVE.EQP_W; // Reset to bamboo pole
+        } else {
+            state.EQP_W = weapon; // Normalize to uppercase
+        }
+    }
+
+    // 3. Sanitize EQUIPPED ARMOR - must be valid armor or empty
+    if (state.EQP_A) {
+        const armor = state.EQP_A.trim().toUpperCase();
+        if (armor && (!EQUIPMENT[armor] || EQUIPMENT[armor].type !== "armor")) {
+            state.EQP_A = DEFAULT_SAVE.EQP_A; // Reset to clothes
+        } else {
+            state.EQP_A = armor; // Normalize to uppercase
+        }
+    }
+
+    // 4. Sanitize EQUIPPED SHIELD - must be valid shield or empty
+    if (state.EQP_S) {
+        const shield = state.EQP_S.trim().toUpperCase();
+        if (shield && (!EQUIPMENT[shield] || EQUIPMENT[shield].type !== "shield")) {
+            state.EQP_S = ""; // Remove invalid shield
+        } else {
+            state.EQP_S = shield; // Normalize to uppercase
+        }
+    }
+
+    // 5. Sanitize FLAGS - only keep valid quest flags
+    if (state.FLAGS) {
+        const flags = state.FLAGS.split(',').map(f => f.trim().toUpperCase()).filter(x => x);
+        const validFlags = flags.filter(flag => VALID_FLAGS.includes(flag));
+        state.FLAGS = validFlags.length > 0 ? validFlags.join(',') : "GAME_START";
+    }
+
+    // 6. Sanitize LOCATION - must be valid location
+    if (state.LOC) {
+        const loc = state.LOC.trim().toUpperCase();
+        if (!LOCATION_DESCRIPTIONS.hasOwnProperty(loc)) {
+            state.LOC = DEFAULT_SAVE.LOC; // Reset to throne room
+        } else {
+            state.LOC = loc; // Normalize to uppercase
+        }
+    }
+
+    // 7. Sanitize COMBAT - monster must exist in database
+    if (state.COMBAT && state.COMBAT.trim()) {
+        const combatMatch = state.COMBAT.match(/^([A-Z_0-9]+)_HP(\d+)$/);
+        if (combatMatch) {
+            const monsterName = combatMatch[1];
+            if (!MONSTERS.hasOwnProperty(monsterName)) {
+                state.COMBAT = ""; // Clear invalid combat
+            }
+        } else {
+            state.COMBAT = ""; // Clear malformed combat string
+        }
+    }
+
+    return state;
+}
+
+// Apply sanitization to GAME_STATE after databases are loaded
+GAME_STATE = sanitizeSaveState(GAME_STATE);
+
+//#endregion
 
 /* ============================================================================
    [SECTION] CANON GUIDANCE
@@ -1257,35 +1457,136 @@ const _ENGINE_LORE = dynamicLore.map(e => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
 // CRITICAL: SAVE VALIDATION WARNING
 // ═══════════════════════════════════════════════════════════════════════════
 
-const SAVE_PRESENT = checkSaveBlockPresent();
+const SAVE_VALIDATION_ERROR = validateSaveStateIntegrity();
 
-if (!SAVE_PRESENT && messageCount > 1) {
+if (SAVE_VALIDATION_ERROR && messageCount > 1) {
+  let errorDetails = "";
+
+  switch(SAVE_VALIDATION_ERROR.error) {
+    case "MISSING_SAVE_BLOCK":
+      errorDetails = `
+🚨 PROBLEM: Your last message has NO [SAVE: ...] block at all!
+
+🔍 WHAT TO LOOK FOR:
+   - Check if you forgot to include the SAVE block entirely
+   - Verify it's not hidden in a code block or formatting
+   `;
+      break;
+
+    case "MALFORMED_SAVE_BLOCK":
+      errorDetails = `
+🚨 PROBLEM: SAVE block exists but is MALFORMED!
+
+🔍 WHAT TO CHECK:
+   - Missing closing bracket ]
+   - Extra characters after [SAVE:
+   - Nested brackets or invalid syntax
+   `;
+      break;
+
+    case "MISSING_FIELD_SEPARATORS":
+      errorDetails = `
+🚨 PROBLEM: SAVE block missing | (pipe) separators!
+
+🔍 WHAT TO CHECK:
+   - Fields must be separated by | characters
+   - Example: HP=15/15|MP=0/0|LVL=1
+   `;
+      break;
+
+    case "MISSING_REQUIRED_FIELDS":
+      errorDetails = `
+🚨 PROBLEM: SAVE block is INCOMPLETE!
+
+🔍 MISSING FIELDS: ${SAVE_VALIDATION_ERROR.missingFields.join(', ')}
+
+   All these fields are REQUIRED in every SAVE block!
+   `;
+      break;
+
+    case "INVALID_HP_FORMAT":
+    case "INVALID_MP_FORMAT":
+      errorDetails = `
+🚨 PROBLEM: HP or MP has WRONG FORMAT!
+
+🔍 WHAT'S WRONG:
+   ${SAVE_VALIDATION_ERROR.message}
+
+   ✅ CORRECT FORMAT: HP=15/15|MP=5/10
+   ❌ WRONG: HP=15|MP=5  (missing max values)
+   `;
+      break;
+
+    case "INVALID_LOCATION":
+    case "INVALID_FLAGS":
+      errorDetails = `
+🚨 PROBLEM: Critical field has invalid value!
+
+🔍 WHAT'S WRONG:
+   ${SAVE_VALIDATION_ERROR.message}
+
+   Don't use literal "null" or "undefined" text!
+   Use empty string instead: FLAGS=|LOC=TANTEGEL_THRONE
+   `;
+      break;
+
+    default:
+      errorDetails = `
+🚨 PROBLEM: ${SAVE_VALIDATION_ERROR.message}
+   `;
+  }
+
   context.character.personality = `
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚠️⚠️⚠️ CRITICAL ERROR: SAVE BLOCK MISSING OR MALFORMED! ⚠️⚠️⚠️
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃                                                                  ┃
+┃  🔥🔥🔥 FATAL ERROR - GAME STATE FAILURE 🔥🔥🔥                  ┃
+┃                                                                  ┃
+┃  ⛔ THE GAME CANNOT CONTINUE IN THIS STATE! ⛔                   ┃
+┃                                                                  ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
-YOUR LAST MESSAGE DID NOT INCLUDE A VALID [SAVE: ...] BLOCK!
+ERROR TYPE: ${SAVE_VALIDATION_ERROR.error}
+${errorDetails}
 
-This is a FATAL ERROR. The game CANNOT continue without the SAVE state.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-YOU MUST:
-1. Include the SAVE block in EVERY response
-2. Format: [SAVE: HP=##/##|MP=##/##|LVL=#|GOLD=###|EXP=###|STR=#|AGI=#|LOC=LOCATION_NAME|INV=items|EQP_W=weapon|EQP_A=armor|EQP_S=shield|KEYS=#|FLAGS=flags|COMBAT=enemy_data|STATUS=status]
-3. Place it at the END of your response
-4. Use PLAIN TEXT - no box borders around the SAVE line itself
-5. Separate fields with | (pipe)
-6. Use = (equals) between key and value
+⚡ IMMEDIATE ACTION REQUIRED ⚡
 
-EXAMPLE VALID SAVE:
+1. DO NOT generate new story content
+2. DO NOT process the player's command
+3. IMMEDIATELY recover or reconstruct the SAVE state
+4. Include a valid SAVE block in your response
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📋 VALID SAVE BLOCK FORMAT:
+
+[SAVE: HP=##/##|MP=##/##|LVL=#|GOLD=###|EXP=###|STR=#|AGI=#|LOC=LOCATION_NAME|INV=items|EQP_W=weapon|EQP_A=armor|EQP_S=shield|KEYS=#|FLAGS=flags|COMBAT=enemy_data|STATUS=status]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+✅ EXAMPLE VALID SAVE:
+
 [SAVE: HP=15/15|MP=0/0|LVL=1|GOLD=120|EXP=0|STR=4|AGI=4|LOC=TANTEGEL_THRONE|INV=|EQP_W=BAMBOO_POLE|EQP_A=CLOTHES|EQP_S=|KEYS=0|FLAGS=GAME_START|COMBAT=|STATUS=]
 
-RECOVER THE GAME STATE FROM CONTEXT AND REPRINT THE SAVE BLOCK NOW!
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔧 RECOVERY INSTRUCTIONS:
+
+1. Look back at previous messages to find the last valid SAVE state
+2. Reconstruct what happened in your last turn
+3. Update the SAVE state accordingly (HP changes, gold, location, etc.)
+4. Print the corrected SAVE block at the END of your recovery message
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+⚠️ THIS MESSAGE WILL REPEAT UNTIL YOU FIX THE SAVE STATE ⚠️
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ` + context.character.personality;
 }
