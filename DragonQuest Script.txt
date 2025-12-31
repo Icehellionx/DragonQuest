@@ -555,6 +555,233 @@ if (DEBUG && validationResult.warnings.length > 0) {
     // For now they silently correct the state
 }
 
+/* ============================================================================
+   [SECTION] ADVANCED ANTI-HALLUCINATION VALIDATION
+   ========================================================================== */
+//#region ADVANCED_VALIDATION
+
+// Get previous SAVE state from chat history for comparison
+function getPreviousSaveState() {
+    const _lmArr = (context && context.chat && context.chat.last_messages) || [];
+    if (_lmArr.length < 4) return null; // Need at least 2 turns of history
+
+    // Look back through messages to find the second-to-last SAVE block
+    // (last is current turn, we want the one before that)
+    for (let i = _lmArr.length - 3; i >= 0; i--) {
+        const item = _lmArr[i];
+        const txt = (item && typeof item.message === "string") ? item.message : String(item || "");
+        if (txt.includes("[SAVE:")) {
+            const saveMatch = txt.match(/\[SAVE:\s*([^\]]+?)\]/);
+            if (saveMatch) {
+                const saveStr = saveMatch[1].replace(/\s+/g, ' ').trim();
+                const state = {};
+                const pairs = saveStr.split('|');
+                for (const pair of pairs) {
+                    const eqIdx = pair.indexOf('=');
+                    if (eqIdx === -1) continue;
+                    const key = pair.substring(0, eqIdx).trim();
+                    const val = pair.substring(eqIdx + 1).trim();
+                    if (key) state[key] = val;
+                }
+                return state;
+            }
+        }
+    }
+    return null;
+}
+
+// Validate state changes aren't too drastic (anti-hallucination)
+function validateStateChanges(currentState, previousState) {
+    if (!previousState) return { state: currentState, warnings: [] };
+
+    const warnings = [];
+
+    // 1. LEVEL - Can't increase by more than 1 per turn
+    const prevLevel = parseInt(previousState.LVL) || 1;
+    const currLevel = parseInt(currentState.LVL) || 1;
+
+    if (currLevel > prevLevel + 1) {
+        currentState.LVL = String(prevLevel + 1);
+        warnings.push(`Level jumped from ${prevLevel} to ${currLevel}, capped to ${prevLevel + 1}`);
+    }
+
+    if (currLevel < prevLevel) {
+        currentState.LVL = String(prevLevel);
+        warnings.push(`Level decreased from ${prevLevel} to ${currLevel}, restored to ${prevLevel}`);
+    }
+
+    // 2. GOLD - Can't increase by more than 10,000 per turn (except special events)
+    const prevGold = parseInt(previousState.GOLD) || 0;
+    const currGold = parseInt(currentState.GOLD) || 0;
+
+    if (currGold > prevGold + 10000) {
+        currentState.GOLD = String(prevGold + 10000);
+        warnings.push(`Gold jumped from ${prevGold} to ${currGold}, capped to ${prevGold + 10000}`);
+    }
+
+    // Gold can decrease (buying items, death), but if it increases from death state, suspicious
+    if (prevGold === 0 && currGold > 1000) {
+        // Suspicious - probably hallucinated gold
+        currentState.GOLD = String(Math.min(currGold, 500));
+        warnings.push(`Suspicious gold increase from 0 to ${currGold}, capped to 500`);
+    }
+
+    // 3. EXP - Should never decrease
+    const prevExp = parseInt(previousState.EXP) || 0;
+    const currExp = parseInt(currentState.EXP) || 0;
+
+    if (currExp < prevExp) {
+        currentState.EXP = String(prevExp);
+        warnings.push(`EXP decreased from ${prevExp} to ${currExp}, restored to ${prevExp}`);
+    }
+
+    // EXP shouldn't jump by more than 2000 in one turn (max is Metal Slime = 115, or boss = 2000)
+    if (currExp > prevExp + 2100) {
+        currentState.EXP = String(prevExp + 2100);
+        warnings.push(`EXP jumped from ${prevExp} to ${currExp}, capped to ${prevExp + 2100}`);
+    }
+
+    // 4. MAX HP/MP - Should only increase, never decrease (except death reset)
+    const prevMaxHP = parseInt((previousState.HP || "15/15").split('/')[1]) || 15;
+    const currMaxHP = parseInt((currentState.HP || "15/15").split('/')[1]) || 15;
+
+    if (currMaxHP < prevMaxHP && currMaxHP !== 15) {
+        // Max HP decreased but not to starting value - suspicious
+        const currHP = parseInt((currentState.HP || "15/15").split('/')[0]) || 15;
+        currentState.HP = `${Math.min(currHP, prevMaxHP)}/${prevMaxHP}`;
+        warnings.push(`Max HP decreased from ${prevMaxHP} to ${currMaxHP}, restored to ${prevMaxHP}`);
+    }
+
+    const prevMaxMP = parseInt((previousState.MP || "0/0").split('/')[1]) || 0;
+    const currMaxMP = parseInt((currentState.MP || "0/0").split('/')[1]) || 0;
+
+    if (currMaxMP < prevMaxMP && currMaxMP !== 0) {
+        // Max MP decreased but not to starting value - suspicious
+        const currMP = parseInt((currentState.MP || "0/0").split('/')[0]) || 0;
+        currentState.MP = `${Math.min(currMP, prevMaxMP)}/${prevMaxMP}`;
+        warnings.push(`Max MP decreased from ${prevMaxMP} to ${currMaxMP}, restored to ${prevMaxMP}`);
+    }
+
+    return { state: currentState, warnings };
+}
+
+// Validate equipment ownership (can't equip what you don't have)
+function validateEquipmentOwnership(state) {
+    const warnings = [];
+    const inventory = (state.INV || "").split(',').map(i => i.trim().toUpperCase()).filter(x => x);
+
+    // Get equipped items
+    const equippedWeapon = (state.EQP_W || "").trim().toUpperCase();
+    const equippedArmor = (state.EQP_A || "").trim().toUpperCase();
+    const equippedShield = (state.EQP_S || "").trim().toUpperCase();
+
+    // Starting equipment is always allowed (don't need to be in inventory)
+    const startingEquipment = ["BAMBOO_POLE", "CLOTHES"];
+
+    // Check weapon
+    if (equippedWeapon && !startingEquipment.includes(equippedWeapon)) {
+        // Must be in inventory to equip (unless it's equipped, then it's not in INV)
+        // This is OK - equipped items don't need to be in INV
+    }
+
+    // Note: In Dragon Quest, equipped items are NOT in inventory
+    // So this check is mainly to ensure items exist in EQUIPMENT database
+    // which is already done by sanitizeSaveState()
+
+    return { state, warnings };
+}
+
+// Validate flag prerequisites (can't have advanced flags without prerequisites)
+function validateFlagPrerequisites(state) {
+    const warnings = [];
+    const flags = (state.FLAGS || "").split(',').map(f => f.trim().toUpperCase()).filter(x => x);
+
+    // Define flag prerequisites
+    const prerequisites = {
+        "RAINBOW_BRIDGE_CREATED": ["RAINBOW_DROP_CREATED"],
+        "DRAGONLORD_DEFEATED": ["RAINBOW_BRIDGE_CREATED"],
+        "GAME_WON": ["DRAGONLORD_DEFEATED"],
+        "GWAELINS_LOVE_RECEIVED": ["PRINCESS_SAVED"]
+    };
+
+    // Check each flag for prerequisites
+    for (const flag of flags) {
+        if (prerequisites[flag]) {
+            for (const prereq of prerequisites[flag]) {
+                if (!flags.includes(prereq)) {
+                    // Missing prerequisite - remove the advanced flag
+                    const flagIndex = flags.indexOf(flag);
+                    if (flagIndex > -1) {
+                        flags.splice(flagIndex, 1);
+                        warnings.push(`Flag ${flag} requires ${prereq}, removed ${flag}`);
+                    }
+                }
+            }
+        }
+    }
+
+    state.FLAGS = flags.join(',');
+    return { state, warnings };
+}
+
+// Validate location accessibility (some locations require flags)
+function validateLocationAccess(state) {
+    const warnings = [];
+    const location = (state.LOC || "").toUpperCase();
+    const flags = (state.FLAGS || "").split(',').map(f => f.trim().toUpperCase()).filter(x => x);
+
+    // Define location requirements
+    const locationRequirements = {
+        // Charlock Castle requires Rainbow Bridge
+        "CHARLOCK_ENTRANCE": ["RAINBOW_BRIDGE_CREATED"],
+        "CHARLOCK_THRONE": ["RAINBOW_BRIDGE_CREATED"]
+    };
+
+    // Check if current location has requirements
+    if (locationRequirements[location]) {
+        const required = locationRequirements[location];
+        const hasRequirements = required.every(req => flags.includes(req));
+
+        if (!hasRequirements) {
+            // Missing required flag for location - move to safe location
+            state.LOC = "TANTEGEL_THRONE";
+            warnings.push(`Location ${location} requires flags ${required.join(', ')}, moved to TANTEGEL_THRONE`);
+        }
+    }
+
+    return { state, warnings };
+}
+
+// Apply all advanced validations
+const previousSaveState = getPreviousSaveState();
+
+let advancedWarnings = [];
+
+// State change validation (requires previous state)
+const changeResult = validateStateChanges(GAME_STATE, previousSaveState);
+GAME_STATE = changeResult.state;
+advancedWarnings = advancedWarnings.concat(changeResult.warnings);
+
+// Equipment ownership validation
+const equipResult = validateEquipmentOwnership(GAME_STATE);
+GAME_STATE = equipResult.state;
+advancedWarnings = advancedWarnings.concat(equipResult.warnings);
+
+// Flag prerequisites validation
+const flagResult = validateFlagPrerequisites(GAME_STATE);
+GAME_STATE = flagResult.state;
+advancedWarnings = advancedWarnings.concat(flagResult.warnings);
+
+// Location access validation
+const locationResult = validateLocationAccess(GAME_STATE);
+GAME_STATE = locationResult.state;
+advancedWarnings = advancedWarnings.concat(locationResult.warnings);
+
+// Debug output
+if (DEBUG && advancedWarnings.length > 0) {
+    // Could surface these to the LLM in future
+}
+
 //#endregion
 
 /* ============================================================================
