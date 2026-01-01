@@ -27,26 +27,23 @@ let APPLY_LIMIT = 15;
 //#region SAVE_PARSER
 
 function parseSaveState() {
-    const _lmArr = (context && context.chat && context.chat.last_messages)
-        ? context.chat.last_messages : null;
-    if (!_lmArr || _lmArr.length < 2) return null;
+    // Access last_messages as array of strings (0 = most recent, 1 = previous, etc.)
+    const _lmArr = (context && context.character && context.character.last_messages)
+        ? context.character.last_messages : null;
+    if (!_lmArr || _lmArr.length < 1) return null;
 
-    // Try last AI message (index -2 if user is -1)
-    let aiLastMsg = _lmArr[_lmArr.length - 2];
-    let msgText = (aiLastMsg && typeof aiLastMsg.message === "string")
-        ? aiLastMsg.message : String(aiLastMsg || "");
-
-    // Fallback: search backwards for SAVE block
-    if (!msgText.includes("[SAVE:")) {
-        for (let i = _lmArr.length - 1; i >= 0; i--) {
-            const item = _lmArr[i];
-            const txt = (item && typeof item.message === "string") ? item.message : String(item || "");
-            if (txt.includes("[SAVE:")) {
-                msgText = txt;
-                break;
-            }
+    // Search backwards through messages for most recent SAVE block
+    // Index 0 = most recent, 1 = previous, 2 = before that, etc.
+    let msgText = "";
+    for (let i = 0; i < _lmArr.length; i++) {
+        const txt = String(_lmArr[i] || "");
+        if (txt.includes("[SAVE:")) {
+            msgText = txt;
+            break;
         }
     }
+
+    if (!msgText) return null;
 
     // Match SAVE block (non-greedy, handles multiline)
     const saveMatch = msgText.match(/\[SAVE:\s*([^\]]+?)\]/);
@@ -69,14 +66,105 @@ function parseSaveState() {
 
 // Check if last AI message has valid SAVE block
 function checkSaveBlockPresent() {
-    const _lmArr = (context && context.chat && context.chat.last_messages) || [];
-    if (_lmArr.length < 2) return true; // First turn, no check needed
+    const _lmArr = (context && context.character && context.character.last_messages) || [];
+    if (_lmArr.length < 1) return true; // First turn, no check needed
 
-    const aiLastMsg = _lmArr[_lmArr.length - 2];
-    const msgText = (aiLastMsg && typeof aiLastMsg.message === "string")
-        ? aiLastMsg.message : String(aiLastMsg || "");
+    // Index 0 = most recent message, should have SAVE block
+    const msgText = String(_lmArr[0] || "");
 
     return msgText.includes("[SAVE:");
+}
+
+// Comprehensive SAVE state validation - returns error details or null if valid
+function validateSaveStateIntegrity() {
+    const _lmArr = (context && context.character && context.character.last_messages) || [];
+    if (_lmArr.length < 1) return null; // First turn, skip validation
+
+    // Index 0 = most recent message
+    const msgText = String(_lmArr[0] || "");
+
+    // Check 1: SAVE block exists
+    if (!msgText.includes("[SAVE:")) {
+        return {
+            error: "MISSING_SAVE_BLOCK",
+            message: "No [SAVE: ...] block found in your last message!"
+        };
+    }
+
+    // Check 2: SAVE block is properly formatted
+    const saveMatch = msgText.match(/\[SAVE:\s*([^\]]+?)\]/);
+    if (!saveMatch) {
+        return {
+            error: "MALFORMED_SAVE_BLOCK",
+            message: "SAVE block found but could not be parsed! Check for missing brackets or invalid format."
+        };
+    }
+
+    const saveStr = saveMatch[1].replace(/\s+/g, ' ').trim();
+
+    // Check 3: Has field separators
+    if (!saveStr.includes('|')) {
+        return {
+            error: "MISSING_FIELD_SEPARATORS",
+            message: "SAVE block missing | (pipe) separators between fields!"
+        };
+    }
+
+    // Check 4: Parse into key-value pairs
+    const state = {};
+    const pairs = saveStr.split('|');
+    for (const pair of pairs) {
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = pair.substring(0, eqIdx).trim();
+        const val = pair.substring(eqIdx + 1).trim();
+        if (key) state[key] = val;
+    }
+
+    // Check 5: Required fields present
+    const requiredFields = ['HP', 'MP', 'LVL', 'GOLD', 'EXP', 'STR', 'AGI', 'LOC', 'INV', 'EQP_W', 'EQP_A', 'EQP_S', 'KEYS', 'FLAGS', 'COMBAT', 'STATUS'];
+    const missingFields = requiredFields.filter(f => !(f in state));
+
+    if (missingFields.length > 0) {
+        return {
+            error: "MISSING_REQUIRED_FIELDS",
+            message: `SAVE block missing required fields: ${missingFields.join(', ')}`,
+            missingFields: missingFields
+        };
+    }
+
+    // Check 6: HP and MP have proper format (##/##)
+    const hpFormat = /^\d+\/\d+$/;
+    if (!hpFormat.test(state.HP)) {
+        return {
+            error: "INVALID_HP_FORMAT",
+            message: `HP must be in format ##/## (e.g., 15/15), got: ${state.HP}`
+        };
+    }
+    if (!hpFormat.test(state.MP)) {
+        return {
+            error: "INVALID_MP_FORMAT",
+            message: `MP must be in format ##/## (e.g., 0/0), got: ${state.MP}`
+        };
+    }
+
+    // Check 7: Critical string fields are not null/undefined
+    if (state.LOC === 'null' || state.LOC === 'undefined' || !state.LOC) {
+        return {
+            error: "INVALID_LOCATION",
+            message: `LOC field is invalid: ${state.LOC}`
+        };
+    }
+
+    if (state.FLAGS === 'null' || state.FLAGS === 'undefined') {
+        return {
+            error: "INVALID_FLAGS",
+            message: `FLAGS field contains null/undefined instead of actual flags`
+        };
+    }
+
+    // All checks passed
+    return null;
 }
 
 const DEFAULT_SAVE = {
@@ -215,6 +303,481 @@ const EXITS = {
     CHARLOCK_ENTRANCE: { north: "CHARLOCK_THRONE", south: "OVERWORLD" },
     CHARLOCK_THRONE: { south: "CHARLOCK_ENTRANCE" }
 };
+
+/* ============================================================================
+   [SECTION] SAVE STATE SANITIZATION
+   ========================================================================== */
+//#region SANITIZATION
+
+// Define all valid quest flags
+const VALID_FLAGS = [
+    "GAME_START",
+    "PRINCESS_SAVED",
+    "GWAELINS_LOVE_RECEIVED",
+    "ERDRICKS_TOKEN_FOUND",
+    "ERDRICKS_ARMOR_FOUND",
+    "ERDRICKS_SWORD_FOUND",
+    "SUNSTONE_FOUND",
+    "STAFF_OF_RAIN_FOUND",
+    "RAINBOW_DROP_CREATED",
+    "RAINBOW_BRIDGE_CREATED",
+    "DRAGONLORD_DEFEATED",
+    "GAME_WON",
+    "MERCHANTS_FLUTE",
+    "STONES_OF_SUNLIGHT",
+    "GWAELINS_LOVE",
+    "CURSED_BELT",
+    "SILVER_HARP",
+    "DEATH_NECKLACE",
+    "DRAGONS_SCALE",
+    "FAIRY_WATER_ACTIVE"
+];
+
+// Sanitize SAVE state values to only allow valid game items/flags/locations
+// This prevents the LLM from creating fake items, monsters, or quest flags
+function sanitizeSaveState(state) {
+    // 1. Sanitize INVENTORY - only keep valid EQUIPMENT items
+    if (state.INV) {
+        const invItems = state.INV.split(',').map(i => i.trim().toUpperCase()).filter(x => x);
+        const validItems = invItems.filter(item => EQUIPMENT.hasOwnProperty(item));
+        state.INV = validItems.join(',');
+    }
+
+    // 2. Sanitize EQUIPPED WEAPON - must be valid weapon or empty
+    if (state.EQP_W) {
+        const weapon = state.EQP_W.trim().toUpperCase();
+        if (weapon && (!EQUIPMENT[weapon] || EQUIPMENT[weapon].type !== "weapon")) {
+            state.EQP_W = DEFAULT_SAVE.EQP_W; // Reset to bamboo pole
+        } else {
+            state.EQP_W = weapon; // Normalize to uppercase
+        }
+    }
+
+    // 3. Sanitize EQUIPPED ARMOR - must be valid armor or empty
+    if (state.EQP_A) {
+        const armor = state.EQP_A.trim().toUpperCase();
+        if (armor && (!EQUIPMENT[armor] || EQUIPMENT[armor].type !== "armor")) {
+            state.EQP_A = DEFAULT_SAVE.EQP_A; // Reset to clothes
+        } else {
+            state.EQP_A = armor; // Normalize to uppercase
+        }
+    }
+
+    // 4. Sanitize EQUIPPED SHIELD - must be valid shield or empty
+    if (state.EQP_S) {
+        const shield = state.EQP_S.trim().toUpperCase();
+        if (shield && (!EQUIPMENT[shield] || EQUIPMENT[shield].type !== "shield")) {
+            state.EQP_S = ""; // Remove invalid shield
+        } else {
+            state.EQP_S = shield; // Normalize to uppercase
+        }
+    }
+
+    // 5. Sanitize FLAGS - only keep valid quest flags
+    if (state.FLAGS) {
+        const flags = state.FLAGS.split(',').map(f => f.trim().toUpperCase()).filter(x => x);
+        const validFlags = flags.filter(flag => VALID_FLAGS.includes(flag));
+        state.FLAGS = validFlags.length > 0 ? validFlags.join(',') : "GAME_START";
+    }
+
+    // 6. Sanitize LOCATION - must be valid location
+    if (state.LOC) {
+        const loc = state.LOC.trim().toUpperCase();
+        if (!LOCATION_DESCRIPTIONS.hasOwnProperty(loc)) {
+            state.LOC = DEFAULT_SAVE.LOC; // Reset to throne room
+        } else {
+            state.LOC = loc; // Normalize to uppercase
+        }
+    }
+
+    // 7. Sanitize COMBAT - monster must exist in database
+    if (state.COMBAT && state.COMBAT.trim()) {
+        const combatMatch = state.COMBAT.match(/^([A-Z_0-9]+)_HP(\d+)$/);
+        if (combatMatch) {
+            const monsterName = combatMatch[1];
+            if (!MONSTERS.hasOwnProperty(monsterName)) {
+                state.COMBAT = ""; // Clear invalid combat
+            }
+        } else {
+            state.COMBAT = ""; // Clear malformed combat string
+        }
+    }
+
+    return state;
+}
+
+// Apply sanitization to GAME_STATE after databases are loaded
+GAME_STATE = sanitizeSaveState(GAME_STATE);
+
+//#endregion
+
+/* ============================================================================
+   [SECTION] NUMERIC BOUNDS & LOGICAL CONSISTENCY VALIDATION
+   ========================================================================== */
+//#region BOUNDS_VALIDATION
+
+// Validate numeric bounds and logical consistency of SAVE state
+function validateSaveLogic(state) {
+    const warnings = [];
+
+    // 1. HP BOUNDS - Current HP can't exceed Max HP or be negative
+    const hpParts = (state.HP || "15/15").split('/');
+    const currentHP = parseInt(hpParts[0]) || 0;
+    const maxHP = parseInt(hpParts[1]) || 15;
+
+    if (currentHP > maxHP) {
+        state.HP = `${maxHP}/${maxHP}`; // Cap current HP to max
+        warnings.push(`Current HP (${currentHP}) exceeded Max HP (${maxHP}), capped to ${maxHP}/${maxHP}`);
+    }
+    if (currentHP < 0) {
+        state.HP = `0/${maxHP}`; // HP can't be negative
+        warnings.push(`HP was negative, set to 0/${maxHP}`);
+    }
+    if (maxHP < 15 || maxHP > 999) {
+        state.HP = "15/15"; // Max HP should be reasonable
+        warnings.push(`Max HP out of bounds, reset to 15/15`);
+    }
+
+    // 2. MP BOUNDS - Current MP can't exceed Max MP or be negative
+    const mpParts = (state.MP || "0/0").split('/');
+    const currentMP = parseInt(mpParts[0]) || 0;
+    const maxMP = parseInt(mpParts[1]) || 0;
+
+    if (currentMP > maxMP) {
+        state.MP = `${maxMP}/${maxMP}`; // Cap current MP to max
+        warnings.push(`Current MP (${currentMP}) exceeded Max MP (${maxMP}), capped to ${maxMP}/${maxMP}`);
+    }
+    if (currentMP < 0) {
+        state.MP = `0/${maxMP}`; // MP can't be negative
+        warnings.push(`MP was negative, set to 0/${maxMP}`);
+    }
+    if (maxMP < 0 || maxMP > 999) {
+        state.MP = "0/0"; // Max MP should be reasonable
+        warnings.push(`Max MP out of bounds, reset to 0/0`);
+    }
+
+    // 3. LEVEL BOUNDS - Must be 1-20 (based on LEVEL_THRESHOLDS)
+    const level = parseInt(state.LVL) || 1;
+    if (level < 1) {
+        state.LVL = "1";
+        warnings.push(`Level was less than 1, reset to 1`);
+    }
+    if (level > 20) {
+        state.LVL = "20";
+        warnings.push(`Level exceeded 20, capped to 20`);
+    }
+
+    // 4. GOLD BOUNDS - Can't be negative
+    const gold = parseInt(state.GOLD) || 0;
+    if (gold < 0) {
+        state.GOLD = "0";
+        warnings.push(`Gold was negative, reset to 0`);
+    }
+    if (gold > 999999) {
+        state.GOLD = "999999"; // Reasonable cap
+        warnings.push(`Gold exceeded cap, set to 999999`);
+    }
+
+    // 5. EXP BOUNDS - Can't be negative
+    const exp = parseInt(state.EXP) || 0;
+    if (exp < 0) {
+        state.EXP = "0";
+        warnings.push(`EXP was negative, reset to 0`);
+    }
+    if (exp > 999999) {
+        state.EXP = "999999"; // Reasonable cap
+        warnings.push(`EXP exceeded cap, set to 999999`);
+    }
+
+    // 6. STR/AGI BOUNDS - Should be reasonable (1-255)
+    const str = parseInt(state.STR) || 4;
+    if (str < 1 || str > 255) {
+        state.STR = "4";
+        warnings.push(`STR out of bounds (${str}), reset to 4`);
+    }
+
+    const agi = parseInt(state.AGI) || 4;
+    if (agi < 1 || agi > 255) {
+        state.AGI = "4";
+        warnings.push(`AGI out of bounds (${agi}), reset to 4`);
+    }
+
+    // 7. KEYS BOUNDS - Can't be negative
+    const keys = parseInt(state.KEYS) || 0;
+    if (keys < 0) {
+        state.KEYS = "0";
+        warnings.push(`KEYS was negative, reset to 0`);
+    }
+    if (keys > 99) {
+        state.KEYS = "99"; // Reasonable cap
+        warnings.push(`KEYS exceeded 99, capped to 99`);
+    }
+
+    // 8. LOGICAL CONSISTENCY - Combat in towns is impossible
+    const loc = (state.LOC || "").toUpperCase();
+    const inTown = ["BRECCONARY", "GARINHAM", "RIMULDAR", "CANTLIN", "TANTEGEL_THRONE", "TANTEGEL_COURTYARD", "TANTEGEL_BASEMENT"].includes(loc);
+
+    if (inTown && state.COMBAT && state.COMBAT.trim()) {
+        state.COMBAT = "";
+        warnings.push(`Cannot be in combat while in town/castle, cleared COMBAT state`);
+    }
+
+    // 9. DEATH STATE - If HP is 0, should not be in combat
+    if (currentHP === 0 && state.COMBAT && state.COMBAT.trim()) {
+        state.COMBAT = "";
+        warnings.push(`Cannot be in combat with 0 HP, cleared COMBAT state`);
+    }
+
+    // 10. STATUS CONSISTENCY - Shop status only valid in towns
+    const status = (state.STATUS || "").toUpperCase();
+    const shopStatuses = ["SHOP_WEAPON", "SHOP_ARMOR", "SHOP_ITEM", "INN"];
+
+    if (shopStatuses.some(s => status.includes(s)) && !inTown) {
+        state.STATUS = "";
+        warnings.push(`Shop/Inn status invalid outside towns, cleared STATUS`);
+    }
+
+    return { state, warnings };
+}
+
+// Apply bounds validation to GAME_STATE
+const validationResult = validateSaveLogic(GAME_STATE);
+GAME_STATE = validationResult.state;
+
+// If there were warnings, log them (optional, for debugging)
+if (DEBUG && validationResult.warnings.length > 0) {
+    // These warnings could be surfaced to the LLM in a future version
+    // For now they silently correct the state
+}
+
+/* ============================================================================
+   [SECTION] ADVANCED ANTI-HALLUCINATION VALIDATION
+   ========================================================================== */
+//#region ADVANCED_VALIDATION
+
+// Get previous SAVE state from chat history for comparison
+function getPreviousSaveState() {
+    const _lmArr = (context && context.character && context.character.last_messages) || [];
+    if (_lmArr.length < 2) return null; // Need at least 2 messages in history
+
+    // Index 0 = most recent (current turn), Index 1 = previous turn
+    // We want to find the SAVE block from the previous turn
+    // Start searching from index 1 onwards (skipping index 0)
+    for (let i = 1; i < _lmArr.length; i++) {
+        const txt = String(_lmArr[i] || "");
+        if (txt.includes("[SAVE:")) {
+            const saveMatch = txt.match(/\[SAVE:\s*([^\]]+?)\]/);
+            if (saveMatch) {
+                const saveStr = saveMatch[1].replace(/\s+/g, ' ').trim();
+                const state = {};
+                const pairs = saveStr.split('|');
+                for (const pair of pairs) {
+                    const eqIdx = pair.indexOf('=');
+                    if (eqIdx === -1) continue;
+                    const key = pair.substring(0, eqIdx).trim();
+                    const val = pair.substring(eqIdx + 1).trim();
+                    if (key) state[key] = val;
+                }
+                return state;
+            }
+        }
+    }
+    return null;
+}
+
+// Validate state changes aren't too drastic (anti-hallucination)
+function validateStateChanges(currentState, previousState) {
+    if (!previousState) return { state: currentState, warnings: [] };
+
+    const warnings = [];
+
+    // 1. LEVEL - Can't increase by more than 1 per turn
+    const prevLevel = parseInt(previousState.LVL) || 1;
+    const currLevel = parseInt(currentState.LVL) || 1;
+
+    if (currLevel > prevLevel + 1) {
+        currentState.LVL = String(prevLevel + 1);
+        warnings.push(`Level jumped from ${prevLevel} to ${currLevel}, capped to ${prevLevel + 1}`);
+    }
+
+    if (currLevel < prevLevel) {
+        currentState.LVL = String(prevLevel);
+        warnings.push(`Level decreased from ${prevLevel} to ${currLevel}, restored to ${prevLevel}`);
+    }
+
+    // 2. GOLD - Can't increase by more than 10,000 per turn (except special events)
+    const prevGold = parseInt(previousState.GOLD) || 0;
+    const currGold = parseInt(currentState.GOLD) || 0;
+
+    if (currGold > prevGold + 10000) {
+        currentState.GOLD = String(prevGold + 10000);
+        warnings.push(`Gold jumped from ${prevGold} to ${currGold}, capped to ${prevGold + 10000}`);
+    }
+
+    // Gold can decrease (buying items, death), but if it increases from death state, suspicious
+    if (prevGold === 0 && currGold > 1000) {
+        // Suspicious - probably hallucinated gold
+        currentState.GOLD = String(Math.min(currGold, 500));
+        warnings.push(`Suspicious gold increase from 0 to ${currGold}, capped to 500`);
+    }
+
+    // 3. EXP - Should never decrease
+    const prevExp = parseInt(previousState.EXP) || 0;
+    const currExp = parseInt(currentState.EXP) || 0;
+
+    if (currExp < prevExp) {
+        currentState.EXP = String(prevExp);
+        warnings.push(`EXP decreased from ${prevExp} to ${currExp}, restored to ${prevExp}`);
+    }
+
+    // EXP shouldn't jump by more than 2000 in one turn (max is Metal Slime = 115, or boss = 2000)
+    if (currExp > prevExp + 2100) {
+        currentState.EXP = String(prevExp + 2100);
+        warnings.push(`EXP jumped from ${prevExp} to ${currExp}, capped to ${prevExp + 2100}`);
+    }
+
+    // 4. MAX HP/MP - Should only increase, never decrease (except death reset)
+    const prevMaxHP = parseInt((previousState.HP || "15/15").split('/')[1]) || 15;
+    const currMaxHP = parseInt((currentState.HP || "15/15").split('/')[1]) || 15;
+
+    if (currMaxHP < prevMaxHP && currMaxHP !== 15) {
+        // Max HP decreased but not to starting value - suspicious
+        const currHP = parseInt((currentState.HP || "15/15").split('/')[0]) || 15;
+        currentState.HP = `${Math.min(currHP, prevMaxHP)}/${prevMaxHP}`;
+        warnings.push(`Max HP decreased from ${prevMaxHP} to ${currMaxHP}, restored to ${prevMaxHP}`);
+    }
+
+    const prevMaxMP = parseInt((previousState.MP || "0/0").split('/')[1]) || 0;
+    const currMaxMP = parseInt((currentState.MP || "0/0").split('/')[1]) || 0;
+
+    if (currMaxMP < prevMaxMP && currMaxMP !== 0) {
+        // Max MP decreased but not to starting value - suspicious
+        const currMP = parseInt((currentState.MP || "0/0").split('/')[0]) || 0;
+        currentState.MP = `${Math.min(currMP, prevMaxMP)}/${prevMaxMP}`;
+        warnings.push(`Max MP decreased from ${prevMaxMP} to ${currMaxMP}, restored to ${prevMaxMP}`);
+    }
+
+    return { state: currentState, warnings };
+}
+
+// Validate equipment ownership (can't equip what you don't have)
+function validateEquipmentOwnership(state) {
+    const warnings = [];
+    const inventory = (state.INV || "").split(',').map(i => i.trim().toUpperCase()).filter(x => x);
+
+    // Get equipped items
+    const equippedWeapon = (state.EQP_W || "").trim().toUpperCase();
+    const equippedArmor = (state.EQP_A || "").trim().toUpperCase();
+    const equippedShield = (state.EQP_S || "").trim().toUpperCase();
+
+    // Starting equipment is always allowed (don't need to be in inventory)
+    const startingEquipment = ["BAMBOO_POLE", "CLOTHES"];
+
+    // Check weapon
+    if (equippedWeapon && !startingEquipment.includes(equippedWeapon)) {
+        // Must be in inventory to equip (unless it's equipped, then it's not in INV)
+        // This is OK - equipped items don't need to be in INV
+    }
+
+    // Note: In Dragon Quest, equipped items are NOT in inventory
+    // So this check is mainly to ensure items exist in EQUIPMENT database
+    // which is already done by sanitizeSaveState()
+
+    return { state, warnings };
+}
+
+// Validate flag prerequisites (can't have advanced flags without prerequisites)
+function validateFlagPrerequisites(state) {
+    const warnings = [];
+    const flags = (state.FLAGS || "").split(',').map(f => f.trim().toUpperCase()).filter(x => x);
+
+    // Define flag prerequisites
+    const prerequisites = {
+        "RAINBOW_BRIDGE_CREATED": ["RAINBOW_DROP_CREATED"],
+        "DRAGONLORD_DEFEATED": ["RAINBOW_BRIDGE_CREATED"],
+        "GAME_WON": ["DRAGONLORD_DEFEATED"],
+        "GWAELINS_LOVE_RECEIVED": ["PRINCESS_SAVED"]
+    };
+
+    // Check each flag for prerequisites
+    for (const flag of flags) {
+        if (prerequisites[flag]) {
+            for (const prereq of prerequisites[flag]) {
+                if (!flags.includes(prereq)) {
+                    // Missing prerequisite - remove the advanced flag
+                    const flagIndex = flags.indexOf(flag);
+                    if (flagIndex > -1) {
+                        flags.splice(flagIndex, 1);
+                        warnings.push(`Flag ${flag} requires ${prereq}, removed ${flag}`);
+                    }
+                }
+            }
+        }
+    }
+
+    state.FLAGS = flags.join(',');
+    return { state, warnings };
+}
+
+// Validate location accessibility (some locations require flags)
+function validateLocationAccess(state) {
+    const warnings = [];
+    const location = (state.LOC || "").toUpperCase();
+    const flags = (state.FLAGS || "").split(',').map(f => f.trim().toUpperCase()).filter(x => x);
+
+    // Define location requirements
+    const locationRequirements = {
+        // Charlock Castle requires Rainbow Bridge
+        "CHARLOCK_ENTRANCE": ["RAINBOW_BRIDGE_CREATED"],
+        "CHARLOCK_THRONE": ["RAINBOW_BRIDGE_CREATED"]
+    };
+
+    // Check if current location has requirements
+    if (locationRequirements[location]) {
+        const required = locationRequirements[location];
+        const hasRequirements = required.every(req => flags.includes(req));
+
+        if (!hasRequirements) {
+            // Missing required flag for location - move to safe location
+            state.LOC = "TANTEGEL_THRONE";
+            warnings.push(`Location ${location} requires flags ${required.join(', ')}, moved to TANTEGEL_THRONE`);
+        }
+    }
+
+    return { state, warnings };
+}
+
+// Apply all advanced validations
+const previousSaveState = getPreviousSaveState();
+
+let advancedWarnings = [];
+
+// State change validation (requires previous state)
+const changeResult = validateStateChanges(GAME_STATE, previousSaveState);
+GAME_STATE = changeResult.state;
+advancedWarnings = advancedWarnings.concat(changeResult.warnings);
+
+// Equipment ownership validation
+const equipResult = validateEquipmentOwnership(GAME_STATE);
+GAME_STATE = equipResult.state;
+advancedWarnings = advancedWarnings.concat(equipResult.warnings);
+
+// Flag prerequisites validation
+const flagResult = validateFlagPrerequisites(GAME_STATE);
+GAME_STATE = flagResult.state;
+advancedWarnings = advancedWarnings.concat(flagResult.warnings);
+
+// Location access validation
+const locationResult = validateLocationAccess(GAME_STATE);
+GAME_STATE = locationResult.state;
+advancedWarnings = advancedWarnings.concat(locationResult.warnings);
+
+// Debug output
+if (DEBUG && advancedWarnings.length > 0) {
+    // Could surface these to the LLM in future
+}
+
+//#endregion
 
 /* ============================================================================
    [SECTION] CANON GUIDANCE
@@ -1257,35 +1820,136 @@ const _ENGINE_LORE = dynamicLore.map(e => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════════
 // CRITICAL: SAVE VALIDATION WARNING
 // ═══════════════════════════════════════════════════════════════════════════
 
-const SAVE_PRESENT = checkSaveBlockPresent();
+const SAVE_VALIDATION_ERROR = validateSaveStateIntegrity();
 
-if (!SAVE_PRESENT && messageCount > 1) {
+if (SAVE_VALIDATION_ERROR && messageCount > 1) {
+  let errorDetails = "";
+
+  switch(SAVE_VALIDATION_ERROR.error) {
+    case "MISSING_SAVE_BLOCK":
+      errorDetails = `
+🚨 PROBLEM: Your last message has NO [SAVE: ...] block at all!
+
+🔍 WHAT TO LOOK FOR:
+   - Check if you forgot to include the SAVE block entirely
+   - Verify it's not hidden in a code block or formatting
+   `;
+      break;
+
+    case "MALFORMED_SAVE_BLOCK":
+      errorDetails = `
+🚨 PROBLEM: SAVE block exists but is MALFORMED!
+
+🔍 WHAT TO CHECK:
+   - Missing closing bracket ]
+   - Extra characters after [SAVE:
+   - Nested brackets or invalid syntax
+   `;
+      break;
+
+    case "MISSING_FIELD_SEPARATORS":
+      errorDetails = `
+🚨 PROBLEM: SAVE block missing | (pipe) separators!
+
+🔍 WHAT TO CHECK:
+   - Fields must be separated by | characters
+   - Example: HP=15/15|MP=0/0|LVL=1
+   `;
+      break;
+
+    case "MISSING_REQUIRED_FIELDS":
+      errorDetails = `
+🚨 PROBLEM: SAVE block is INCOMPLETE!
+
+🔍 MISSING FIELDS: ${SAVE_VALIDATION_ERROR.missingFields.join(', ')}
+
+   All these fields are REQUIRED in every SAVE block!
+   `;
+      break;
+
+    case "INVALID_HP_FORMAT":
+    case "INVALID_MP_FORMAT":
+      errorDetails = `
+🚨 PROBLEM: HP or MP has WRONG FORMAT!
+
+🔍 WHAT'S WRONG:
+   ${SAVE_VALIDATION_ERROR.message}
+
+   ✅ CORRECT FORMAT: HP=15/15|MP=5/10
+   ❌ WRONG: HP=15|MP=5  (missing max values)
+   `;
+      break;
+
+    case "INVALID_LOCATION":
+    case "INVALID_FLAGS":
+      errorDetails = `
+🚨 PROBLEM: Critical field has invalid value!
+
+🔍 WHAT'S WRONG:
+   ${SAVE_VALIDATION_ERROR.message}
+
+   Don't use literal "null" or "undefined" text!
+   Use empty string instead: FLAGS=|LOC=TANTEGEL_THRONE
+   `;
+      break;
+
+    default:
+      errorDetails = `
+🚨 PROBLEM: ${SAVE_VALIDATION_ERROR.message}
+   `;
+  }
+
   context.character.personality = `
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-⚠️⚠️⚠️ CRITICAL ERROR: SAVE BLOCK MISSING OR MALFORMED! ⚠️⚠️⚠️
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃                                                                  ┃
+┃  🔥🔥🔥 FATAL ERROR - GAME STATE FAILURE 🔥🔥🔥                  ┃
+┃                                                                  ┃
+┃  ⛔ THE GAME CANNOT CONTINUE IN THIS STATE! ⛔                   ┃
+┃                                                                  ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
-YOUR LAST MESSAGE DID NOT INCLUDE A VALID [SAVE: ...] BLOCK!
+ERROR TYPE: ${SAVE_VALIDATION_ERROR.error}
+${errorDetails}
 
-This is a FATAL ERROR. The game CANNOT continue without the SAVE state.
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-YOU MUST:
-1. Include the SAVE block in EVERY response
-2. Format: [SAVE: HP=##/##|MP=##/##|LVL=#|GOLD=###|EXP=###|STR=#|AGI=#|LOC=LOCATION_NAME|INV=items|EQP_W=weapon|EQP_A=armor|EQP_S=shield|KEYS=#|FLAGS=flags|COMBAT=enemy_data|STATUS=status]
-3. Place it at the END of your response
-4. Use PLAIN TEXT - no box borders around the SAVE line itself
-5. Separate fields with | (pipe)
-6. Use = (equals) between key and value
+⚡ IMMEDIATE ACTION REQUIRED ⚡
 
-EXAMPLE VALID SAVE:
+1. DO NOT generate new story content
+2. DO NOT process the player's command
+3. IMMEDIATELY recover or reconstruct the SAVE state
+4. Include a valid SAVE block in your response
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+📋 VALID SAVE BLOCK FORMAT:
+
+[SAVE: HP=##/##|MP=##/##|LVL=#|GOLD=###|EXP=###|STR=#|AGI=#|LOC=LOCATION_NAME|INV=items|EQP_W=weapon|EQP_A=armor|EQP_S=shield|KEYS=#|FLAGS=flags|COMBAT=enemy_data|STATUS=status]
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+✅ EXAMPLE VALID SAVE:
+
 [SAVE: HP=15/15|MP=0/0|LVL=1|GOLD=120|EXP=0|STR=4|AGI=4|LOC=TANTEGEL_THRONE|INV=|EQP_W=BAMBOO_POLE|EQP_A=CLOTHES|EQP_S=|KEYS=0|FLAGS=GAME_START|COMBAT=|STATUS=]
 
-RECOVER THE GAME STATE FROM CONTEXT AND REPRINT THE SAVE BLOCK NOW!
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔧 RECOVERY INSTRUCTIONS:
+
+1. Look back at previous messages to find the last valid SAVE state
+2. Reconstruct what happened in your last turn
+3. Update the SAVE state accordingly (HP changes, gold, location, etc.)
+4. Print the corrected SAVE block at the END of your recovery message
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+⚠️ THIS MESSAGE WILL REPEAT UNTIL YOU FIX THE SAVE STATE ⚠️
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ` + context.character.personality;
 }
