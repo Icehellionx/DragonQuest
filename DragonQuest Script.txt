@@ -122,7 +122,7 @@ function validateSaveStateIntegrity() {
     }
 
     // Check 5: Required fields present
-    const requiredFields = ['HP', 'MP', 'LVL', 'GOLD', 'EXP', 'STR', 'AGI', 'LOC', 'INV', 'EQP_W', 'EQP_A', 'EQP_S', 'KEYS', 'FLAGS', 'COMBAT', 'STATUS'];
+    const requiredFields = ['HP', 'MP', 'LVL', 'GOLD', 'EXP', 'STR', 'AGI', 'X', 'Y', 'LOC', 'INV', 'EQP_W', 'EQP_A', 'EQP_S', 'KEYS', 'FLAGS', 'COMBAT', 'STATUS'];
     const missingFields = requiredFields.filter(f => !(f in state));
 
     if (missingFields.length > 0) {
@@ -169,7 +169,7 @@ function validateSaveStateIntegrity() {
 
 const DEFAULT_SAVE = {
     HP: "15/15", MP: "0/0", LVL: "1", GOLD: "120", EXP: "0",
-    STR: "4", AGI: "4", LOC: "TANTEGEL_THRONE", INV: "",
+    STR: "4", AGI: "4", X: "64", Y: "64", LOC: "TANTEGEL_THRONE", INV: "",
     EQP_W: "BAMBOO_POLE", EQP_A: "CLOTHES", EQP_S: "",
     KEYS: "0", FLAGS: "GAME_START", COMBAT: "", STATUS: ""
 };
@@ -220,6 +220,14 @@ function getGold() {
     return isNaN(val) ? 120 : val;
 }
 function getLocation() { return (GAME_STATE.LOC || "TANTEGEL_THRONE").toUpperCase(); }
+function getX() {
+    const val = parseInt(GAME_STATE.X || "64");
+    return isNaN(val) ? 64 : val;
+}
+function getY() {
+    const val = parseInt(GAME_STATE.Y || "64");
+    return isNaN(val) ? 64 : val;
+}
 function getFlags() { return (GAME_STATE.FLAGS || "").split(',').map(f => f.trim()).filter(x => x); }
 function hasFlag(flag) { return getFlags().map(f => f.toUpperCase()).includes(flag.toUpperCase()); }
 function inCombat() { return !!(GAME_STATE.COMBAT && GAME_STATE.COMBAT.trim()); }
@@ -303,6 +311,64 @@ const EXITS = {
     CHARLOCK_ENTRANCE: { north: "CHARLOCK_THRONE", south: "OVERWORLD" },
     CHARLOCK_THRONE: { south: "CHARLOCK_ENTRANCE" }
 };
+
+// World coordinate system - 128x128 grid (0-127 for X and Y)
+const WORLD_MAP = {
+    // Map boundaries
+    MIN_X: 0,
+    MAX_X: 127,
+    MIN_Y: 0,
+    MAX_Y: 127,
+
+    // Named location coordinates (towns, castles, dungeons)
+    LOCATIONS: {
+        TANTEGEL_THRONE: { x: 64, y: 64 },      // Center of world (inside castle)
+        TANTEGEL_COURTYARD: { x: 64, y: 64 },   // Same position as throne
+        BRECCONARY: { x: 64, y: 75 },           // 11 steps south of Tantegel
+        GARINHAM: { x: 85, y: 48 },             // Northeast (~27 steps)
+        RIMULDAR: { x: 42, y: 88 },             // Southwest (~34 steps)
+        CANTLIN: { x: 98, y: 102 },             // Far southeast (~53 steps)
+        CHARLOCK_ENTRANCE: { x: 18, y: 25 },    // Far northwest (~61 steps)
+        CHARLOCK_THRONE: { x: 18, y: 24 },      // Inside Charlock (1 north of entrance)
+        CAVE: { x: 55, y: 52 }                  // Cave location (northwest of Tantegel)
+    }
+};
+
+// Calculate distance from a coordinate to Tantegel Castle (for zone calculation)
+function getDistanceFromTantegel(x, y) {
+    const tantegelX = WORLD_MAP.LOCATIONS.TANTEGEL_THRONE.x;
+    const tantegelY = WORLD_MAP.LOCATIONS.TANTEGEL_THRONE.y;
+    const dx = x - tantegelX;
+    const dy = y - tantegelY;
+    return Math.sqrt(dx * dx + dy * dy);
+}
+
+// Get encounter zone based on distance from Tantegel
+function getEncounterZone(x, y) {
+    const distance = getDistanceFromTantegel(x, y);
+
+    if (distance < 20) return 1;      // Zone 1: Close to Tantegel (beginner enemies)
+    if (distance < 35) return 2;      // Zone 2: Medium distance (intermediate enemies)
+    if (distance < 55) return 3;      // Zone 3: Far from Tantegel (advanced enemies)
+    return 4;                         // Zone 4: Very far (endgame enemies)
+}
+
+// Check if coordinates match a named location
+function getLocationAtCoords(x, y) {
+    for (const [locName, coords] of Object.entries(WORLD_MAP.LOCATIONS)) {
+        // Special handling: indoor locations and OVERWORLD don't match coordinates
+        if (locName === "TANTEGEL_THRONE" || locName === "TANTEGEL_BASEMENT" ||
+            locName === "CHARLOCK_THRONE" || locName === "CAVE") {
+            continue; // These are entered via special transitions, not by walking
+        }
+
+        // Check if coordinates match (within 1 tile for towns/entrances)
+        if (Math.abs(coords.x - x) <= 1 && Math.abs(coords.y - y) <= 1) {
+            return locName;
+        }
+    }
+    return "OVERWORLD"; // Default to overworld if no location matches
+}
 
 /* ============================================================================
    [SECTION] SAVE STATE SANITIZATION
@@ -513,7 +579,28 @@ function validateSaveLogic(state) {
         warnings.push(`KEYS exceeded 99, capped to 99`);
     }
 
-    // 8. LOGICAL CONSISTENCY - Combat in towns is impossible
+    // 8. X/Y COORDINATE BOUNDS - Must be within world map boundaries
+    const x = parseInt(state.X) || 64;
+    if (x < WORLD_MAP.MIN_X) {
+        state.X = String(WORLD_MAP.MIN_X);
+        warnings.push(`X coordinate ${x} below minimum, set to ${WORLD_MAP.MIN_X}`);
+    }
+    if (x > WORLD_MAP.MAX_X) {
+        state.X = String(WORLD_MAP.MAX_X);
+        warnings.push(`X coordinate ${x} above maximum, set to ${WORLD_MAP.MAX_X}`);
+    }
+
+    const y = parseInt(state.Y) || 64;
+    if (y < WORLD_MAP.MIN_Y) {
+        state.Y = String(WORLD_MAP.MIN_Y);
+        warnings.push(`Y coordinate ${y} below minimum, set to ${WORLD_MAP.MIN_Y}`);
+    }
+    if (y > WORLD_MAP.MAX_Y) {
+        state.Y = String(WORLD_MAP.MAX_Y);
+        warnings.push(`Y coordinate ${y} above maximum, set to ${WORLD_MAP.MAX_Y}`);
+    }
+
+    // 9. LOGICAL CONSISTENCY - Combat in towns is impossible
     const loc = (state.LOC || "").toUpperCase();
     const inTown = ["BRECCONARY", "GARINHAM", "RIMULDAR", "CANTLIN", "TANTEGEL_THRONE", "TANTEGEL_COURTYARD", "TANTEGEL_BASEMENT"].includes(loc);
 
@@ -522,13 +609,13 @@ function validateSaveLogic(state) {
         warnings.push(`Cannot be in combat while in town/castle, cleared COMBAT state`);
     }
 
-    // 9. DEATH STATE - If HP is 0, should not be in combat
+    // 10. DEATH STATE - If HP is 0, should not be in combat
     if (currentHP === 0 && state.COMBAT && state.COMBAT.trim()) {
         state.COMBAT = "";
         warnings.push(`Cannot be in combat with 0 HP, cleared COMBAT state`);
     }
 
-    // 10. STATUS CONSISTENCY - Shop status only valid in towns
+    // 11. STATUS CONSISTENCY - Shop status only valid in towns
     const status = (state.STATUS || "").toUpperCase();
     const shopStatuses = ["SHOP_WEAPON", "SHOP_ARMOR", "SHOP_ITEM", "INN"];
 
@@ -895,7 +982,13 @@ const dynamicLore = [
 
 King Lorik speaks: "Long ago, the Dragonlord stole the Ball of Light and kidnapped Princess Gwaelin. Monsters now roam freely. Brave warrior, wilt thou restore peace to Alefgard?"
 
-Initialize SAVE state: HP=15/15|MP=0/0|LVL=1|GOLD=120|EXP=0|STR=4|AGI=4|LOC=TANTEGEL_THRONE|INV=|EQP_W=BAMBOO_POLE|EQP_A=CLOTHES|EQP_S=|KEYS=0|FLAGS=GAME_START|COMBAT=|STATUS=
+Initialize SAVE state: HP=15/15|MP=0/0|LVL=1|GOLD=120|EXP=0|STR=4|AGI=4|X=64|Y=64|LOC=TANTEGEL_THRONE|INV=|EQP_W=BAMBOO_POLE|EQP_A=CLOTHES|EQP_S=|KEYS=0|FLAGS=GAME_START|COMBAT=|STATUS=
+
+IMPORTANT: The game now uses a coordinate-based overworld map!
+- World is 128x128 grid (0-127 for both X and Y)
+- Tantegel Castle is at the center (64, 64)
+- Moving updates coordinates and prevents infinite wandering
+- Each location has fixed coordinates on the map
 
 List available commands: STATS, TALK, GO [dir], SEARCH, TAKE, CAST, EQUIP, USE, ATTACK, DEFEND, RUN, BUY/SELL, DOOR, SAVE.
 
@@ -916,6 +1009,8 @@ ${CANON_GUIDANCE}`,
     personality: `Display hero status screen in bordered box format. Parse SAVE state and extract:
 - Level {LVL}, HP {HP}, MP {MP}, Gold {GOLD}, EXP {EXP}
 - Calculate EXP needed for next level using LEVEL_THRESHOLDS
+- Location: {LOC} at coordinates ({X}, {Y})
+- Calculate distance from Tantegel: sqrt((X-64)² + (Y-64)²)
 - Equipment: Weapon {EQP_W}, Armor {EQP_A}, Shield {EQP_S}
 - Magic Keys: {KEYS}
 - Inventory items: {INV} (parse comma-separated list)
@@ -965,17 +1060,31 @@ Include SAVE block at end.`,
     priority: 5,
     andAllTags: ["not_in_combat"],
     triggers: ["movement", "traveled"],
-    personality: `Hero moves north. Check current {LOC} in SAVE and EXITS table.
+    personality: `Hero moves north.
 
-If EXITS[LOC].north exists:
-1. Update LOC to new location
-2. Describe new area using LOCATION_DESCRIPTIONS
-3. If moving to/within OVERWORLD: tag for potential random encounter
-4. Update SAVE with new LOC
+COORDINATE-BASED MOVEMENT:
 
-If no north exit: Display "Thou cannot go that way!"
+Current location: {LOC} at coordinates ({X}, {Y})
 
-Include updated SAVE block.`,
+STEP 1: Check if in special location (castle interior, dungeon, etc.)
+If LOC is TANTEGEL_THRONE, TANTEGEL_BASEMENT, CHARLOCK_THRONE, or CAVE:
+- Use EXITS table for these special locations (they don't use coordinates)
+- If EXITS[LOC].north exists, transition to that location
+- If null, display "Thou cannot go that way!"
+- Update SAVE with new LOC (keep coordinates for when exiting to overworld)
+
+STEP 2: If in overworld/town (coordinate-based locations):
+1. Calculate new Y coordinate: newY = {Y} - 1 (north decreases Y)
+2. Check bounds: if newY < 0, display "Thou cannot go that way!" (world edge)
+3. If valid, update: Y=newY in SAVE
+4. Check what location is at new coordinates using getLocationAtCoords(X, newY)
+5. Update LOC to match (could be OVERWORLD, BRECCONARY, GARINHAM, etc.)
+6. Describe new area using LOCATION_DESCRIPTIONS[new LOC]
+7. If entering a town/location, display "You have arrived at [location name]!"
+8. If in OVERWORLD: tag for potential random encounter
+9. Display current coordinates in description: "({X}, {Y})"
+
+Include updated SAVE block with new X, Y, and LOC values.`,
   },
 
   {
@@ -984,7 +1093,26 @@ Include updated SAVE block.`,
     priority: 5,
     andAllTags: ["not_in_combat"],
     triggers: ["movement", "traveled"],
-    personality: `Hero moves south. Check EXITS[LOC].south, update LOC if valid, describe new area. If moving to/in OVERWORLD: tag for encounter. Update SAVE.`,
+    personality: `Hero moves south.
+
+COORDINATE-BASED MOVEMENT:
+
+Current location: {LOC} at coordinates ({X}, {Y})
+
+If in special location (TANTEGEL_THRONE, TANTEGEL_BASEMENT, CHARLOCK_THRONE, CAVE):
+- Use EXITS[LOC].south for special transitions
+- Update LOC based on EXITS table
+- If exiting to OVERWORLD, set coordinates to location's coordinates from WORLD_MAP.LOCATIONS
+
+If in overworld/town:
+1. Calculate: newY = {Y} + 1 (south increases Y)
+2. Check bounds: if newY > 127, display "Thou cannot go that way!"
+3. Update: Y=newY
+4. Determine LOC using getLocationAtCoords({X}, newY)
+5. Describe new area and show coordinates
+6. Tag for encounter if in OVERWORLD
+
+Include updated SAVE with new X, Y, LOC.`,
   },
 
   {
@@ -993,7 +1121,25 @@ Include updated SAVE block.`,
     priority: 5,
     andAllTags: ["not_in_combat"],
     triggers: ["movement", "traveled"],
-    personality: `Hero moves east. Check EXITS[LOC].east, update LOC if valid, describe new area. If moving to/in OVERWORLD: tag for encounter. Update SAVE.`,
+    personality: `Hero moves east.
+
+COORDINATE-BASED MOVEMENT:
+
+Current location: {LOC} at coordinates ({X}, {Y})
+
+If in special location (TANTEGEL_THRONE, TANTEGEL_BASEMENT, CHARLOCK_THRONE, CAVE):
+- Use EXITS[LOC].east for special transitions
+- Update LOC, set coordinates if exiting to overworld
+
+If in overworld/town:
+1. Calculate: newX = {X} + 1 (east increases X)
+2. Check bounds: if newX > 127, display "Thou cannot go that way!"
+3. Update: X=newX
+4. Determine LOC using getLocationAtCoords(newX, {Y})
+5. Describe new area and show coordinates
+6. Tag for encounter if in OVERWORLD
+
+Include updated SAVE with new X, Y, LOC.`,
   },
 
   {
@@ -1002,7 +1148,25 @@ Include updated SAVE block.`,
     priority: 5,
     andAllTags: ["not_in_combat"],
     triggers: ["movement", "traveled"],
-    personality: `Hero moves west. Check EXITS[LOC].west, update LOC if valid, describe new area. If moving to/in OVERWORLD: tag for encounter. Update SAVE.`,
+    personality: `Hero moves west.
+
+COORDINATE-BASED MOVEMENT:
+
+Current location: {LOC} at coordinates ({X}, {Y})
+
+If in special location (TANTEGEL_THRONE, TANTEGEL_BASEMENT, CHARLOCK_THRONE, CAVE):
+- Use EXITS[LOC].west for special transitions
+- Update LOC, set coordinates if exiting to overworld
+
+If in overworld/town:
+1. Calculate: newX = {X} - 1 (west decreases X)
+2. Check bounds: if newX < 0, display "Thou cannot go that way!"
+3. Update: X=newX
+4. Determine LOC using getLocationAtCoords(newX, {Y})
+5. Describe new area and show coordinates
+6. Tag for encounter if in OVERWORLD
+
+Include updated SAVE with new X, Y, LOC.`,
   },
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1140,18 +1304,33 @@ Per Dragon Quest I canon, offers to share the world before battle.`,
     priority: 4,
     probability: 0.3,
     triggers: ["combat_start"],
-    personality: `Random encounter! Based on {LOC} and {LVL}, spawn appropriate monster from MONSTERS database:
-- Zone 1 (LVL 1-3): SLIME, RED_SLIME, DRAKEE
-- Zone 2 (LVL 4-6): GHOST, MAGICIAN
-- Zone 3 (LVL 7-10): SCORPION, DRUIN
-- Zone 4+ (LVL 11+): KNIGHT, DEMON_KNIGHT, MAGIWYVERN
-- Rare (2% chance): METAL_SLIME
+    personality: `Random encounter!
+
+COORDINATE-BASED ENCOUNTER ZONES:
+
+Current position: ({X}, {Y})
+
+STEP 1: Calculate distance from Tantegel Castle (64, 64)
+Use formula: distance = sqrt((X-64)² + (Y-64)²)
+
+STEP 2: Determine zone based on distance:
+- Zone 1 (distance < 20): SLIME, RED_SLIME, DRAKEE
+- Zone 2 (distance 20-35): GHOST, MAGICIAN
+- Zone 3 (distance 35-55): SCORPION, DRUIN
+- Zone 4 (distance 55+): KNIGHT, DEMON_KNIGHT, MAGIWYVERN
+- METAL_SLIME: 2% chance in any zone (extremely rare!)
+
+STEP 3: Select appropriate monster from calculated zone
+- Choose randomly from monsters matching the zone
+- Get monster stats from MONSTERS database
+- Initialize monster HP to max HP
 
 Display: "⚔️ A MONSTER APPEARS! ⚔️"
 Show monster name and HP.
+Show current zone and distance from Tantegel.
 List combat options: ATTACK, CAST [spell], DEFEND, RUN
 
-Set COMBAT={MONSTER_NAME}_HP{X} in SAVE state.
+Set COMBAT={MONSTER_NAME}_HP{maxHP} in SAVE state.
 Include updated SAVE block.`,
   },
 
@@ -1619,7 +1798,8 @@ Include updated SAVE block.`,
 
 Parse and show all SAVE components:
 - Character Stats: HP, MP, Level, Gold, EXP (with next level EXP needed)
-- Location: {LOC} (convert to friendly name from LOCATION_DESCRIPTIONS)
+- Location: {LOC} at coordinates ({X}, {Y})
+- Distance from Tantegel Castle: sqrt((X-64)² + (Y-64)²) tiles
 - Equipment: Weapon, Armor, Shield, Magic Keys
 - Inventory: List all items
 - Quest Progress: List all FLAGS as checkmarks ✓
@@ -1928,13 +2108,13 @@ ${errorDetails}
 
 📋 VALID SAVE BLOCK FORMAT:
 
-[SAVE: HP=##/##|MP=##/##|LVL=#|GOLD=###|EXP=###|STR=#|AGI=#|LOC=LOCATION_NAME|INV=items|EQP_W=weapon|EQP_A=armor|EQP_S=shield|KEYS=#|FLAGS=flags|COMBAT=enemy_data|STATUS=status]
+[SAVE: HP=##/##|MP=##/##|LVL=#|GOLD=###|EXP=###|STR=#|AGI=#|X=##|Y=##|LOC=LOCATION_NAME|INV=items|EQP_W=weapon|EQP_A=armor|EQP_S=shield|KEYS=#|FLAGS=flags|COMBAT=enemy_data|STATUS=status]
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ✅ EXAMPLE VALID SAVE:
 
-[SAVE: HP=15/15|MP=0/0|LVL=1|GOLD=120|EXP=0|STR=4|AGI=4|LOC=TANTEGEL_THRONE|INV=|EQP_W=BAMBOO_POLE|EQP_A=CLOTHES|EQP_S=|KEYS=0|FLAGS=GAME_START|COMBAT=|STATUS=]
+[SAVE: HP=15/15|MP=0/0|LVL=1|GOLD=120|EXP=0|STR=4|AGI=4|X=64|Y=64|LOC=TANTEGEL_THRONE|INV=|EQP_W=BAMBOO_POLE|EQP_A=CLOTHES|EQP_S=|KEYS=0|FLAGS=GAME_START|COMBAT=|STATUS=]
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
